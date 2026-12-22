@@ -1,11 +1,27 @@
 import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { env } from './env';
 
+function shouldUseSsl(connectionString: string): boolean {
+  try {
+    const parsed = new URL(connectionString);
+    if (parsed.searchParams.get('sslmode') === 'disable') {
+      return false;
+    }
+    if (parsed.searchParams.get('sslmode') === 'require') {
+      return true;
+    }
+    return parsed.hostname.endsWith('.neon.tech');
+  } catch {
+    return false;
+  }
+}
+
 export const pool = new Pool({
   connectionString: env.DATABASE_URL,
+  ssl: shouldUseSsl(env.DATABASE_URL) ? { rejectUnauthorized: true } : undefined,
   max: 20,
   idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 5_000,
+  connectionTimeoutMillis: 10_000,
 });
 
 pool.on('error', (err) => {

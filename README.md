@@ -26,20 +26,26 @@ scripts/        # simulator & utility scripts
    ```bash
    cp .env.example .env
    ```
-2. Start PostgreSQL & Redis (with Docker):
-   ```bash
-   docker compose up -d
-   ```
+2. Configure PostgreSQL & Redis (choose one):
+   - **Cloud (Neon + Upstash):** Put your Neon `DATABASE_URL` (`?sslmode=require`) and Upstash `REDIS_URL` (`rediss://...`) in `.env`.
+   - **Local Docker:**
+     ```bash
+     docker compose up -d
+     ```
 3. Install dependencies:
    ```bash
    npm install
    ```
-4. Run API & worker:
+4. Run database migrations:
+   ```bash
+   npm run migrate
+   ```
+5. Run API & worker:
    ```bash
    npm run dev
    npm run dev:worker
    ```
-5. Check health endpoint:
+6. Check health endpoint:
    ```bash
    curl http://localhost:3000/health
    ```
