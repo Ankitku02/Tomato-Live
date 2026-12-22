@@ -6,6 +6,8 @@ import { checkRedisHealth } from './config/redis';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { authRouter } from './modules/auth/auth.routes';
 import { evalRouter } from './modules/eval/eval.routes';
+import { ordersRouter } from './modules/orders/orders.routes';
+import { paymentsRouter } from './modules/payments/payments.routes';
 
 export function createApp(): Express {
   const app = express();
@@ -13,7 +15,9 @@ export function createApp(): Express {
   app.use(helmet());
   app.use(cors());
 
-  // Payment webhook route will be mounted here before express.json() so HMAC verifies raw body.
+  // Mount payment webhook BEFORE express.json() so HMAC verifies exact raw body bytes.
+  app.use('/api/payments', paymentsRouter);
+
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/health', async (_req: Request, res: Response) => {
@@ -32,8 +36,9 @@ export function createApp(): Express {
 
   app.use('/api/auth', authRouter);
   app.use('/api/eval', evalRouter);
+  app.use('/api/orders', ordersRouter);
 
-  // Remaining routes (orders, riders, payments, tracking, support, docs) will be registered here.
+  // Remaining routes (riders, tracking, support, docs) will be registered here.
 
   app.use(notFoundHandler);
   app.use(errorHandler);
