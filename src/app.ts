@@ -4,6 +4,8 @@ import helmet from 'helmet';
 import { checkDatabaseHealth } from './config/db';
 import { checkRedisHealth } from './config/redis';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import { authRouter } from './modules/auth/auth.routes';
+import { evalRouter } from './modules/eval/eval.routes';
 
 export function createApp(): Express {
   const app = express();
@@ -28,7 +30,10 @@ export function createApp(): Express {
     });
   });
 
-  // Feature routes (auth, eval, orders, riders, payments, tracking, support, docs) will be registered here.
+  app.use('/api/auth', authRouter);
+  app.use('/api/eval', evalRouter);
+
+  // Remaining routes (orders, riders, payments, tracking, support, docs) will be registered here.
 
   app.use(notFoundHandler);
   app.use(errorHandler);
