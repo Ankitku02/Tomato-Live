@@ -3,6 +3,7 @@ import { closeDatabase } from './config/db';
 import { env } from './config/env';
 import { closeRedis } from './config/redis';
 import { closeDispatchQueue } from './modules/dispatch/dispatch.queue';
+import { orderPubSubHub } from './modules/tracking/pubsub';
 import { startDispatchWorker } from './workers/dispatch.worker';
 
 const app = createApp();
@@ -25,6 +26,7 @@ async function shutdown(signal: string): Promise<void> {
   server.close(async () => {
     await Promise.allSettled([
       embeddedWorker ? embeddedWorker.close() : Promise.resolve(),
+      orderPubSubHub.close(),
       closeDispatchQueue(),
       closeDatabase(),
       closeRedis(),

@@ -153,12 +153,18 @@ export async function untrackActiveOrderForRider(riderId: string, orderId: strin
   }
 }
 
+export interface ActiveOrderRoute {
+  status: string;
+  pickup: LatLng;
+  drop: LatLng;
+}
+
 export async function publishLocationToActiveOrders(
   riderId: string,
   activeOrderIds: string[],
   location: LatLng,
   updatedAt: string,
-  orderDestinations: Map<string, LatLng>,
+  orderRoutes: Map<string, ActiveOrderRoute>,
 ): Promise<void> {
   if (activeOrderIds.length === 0) return;
 
@@ -166,8 +172,14 @@ export async function publishLocationToActiveOrders(
   const pipeline = redis.pipeline();
 
   for (const orderId of activeOrderIds) {
-    const dest = orderDestinations.get(orderId);
-    const distanceKm = dest ? haversineKm(location, dest) : null;
+    const route = orderRoutes.get(orderId);
+    let distanceKm: number | null = null;
+    if (route) {
+      distanceKm =
+        route.status === 'PICKED_UP'
+          ? haversineKm(location, route.drop)
+          : Number((haversineKm(location, route.pickup) + haversineKm(route.pickup, route.drop)).toFixed(3));
+    }
     const etaMinutes = distanceKm !== null ? estimateEtaMinutes(distanceKm) : null;
 
     pipeline.publish(

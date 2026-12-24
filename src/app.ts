@@ -9,6 +9,8 @@ import { evalRouter } from './modules/eval/eval.routes';
 import { ordersRouter } from './modules/orders/orders.routes';
 import { paymentsRouter } from './modules/payments/payments.routes';
 import { ridersRouter } from './modules/riders/riders.routes';
+import { supportRouter } from './modules/support/support.routes';
+import { trackingRouter } from './modules/tracking/tracking.routes';
 
 export function createApp(): Express {
   const app = express();
@@ -37,10 +39,12 @@ export function createApp(): Express {
 
   app.use('/api/auth', authRouter);
   app.use('/api/eval', evalRouter);
+  app.use('/api/orders', trackingRouter);
   app.use('/api/orders', ordersRouter);
   app.use('/api/riders', ridersRouter);
+  app.use('/api/support', supportRouter);
 
-  // Remaining routes (tracking, support, docs) will be registered here.
+  // OpenAPI /docs will be registered in Step 10.
 
   app.use(notFoundHandler);
   app.use(errorHandler);

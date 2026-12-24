@@ -6,6 +6,7 @@ import { validate } from '../../middleware/validate';
 import { acceptOffer, getActiveOffersForRider } from '../dispatch/dispatch.service';
 import { LatLng } from '../tracking/eta';
 import {
+  ActiveOrderRoute,
   publishLocationToActiveOrders,
   recordRiderLocationPing,
 } from './riders.geo';
@@ -52,18 +53,16 @@ ridersRouter.post(
           [activeOrderIds],
         );
 
-        const destMap = new Map<string, LatLng>();
+        const routeMap = new Map<string, ActiveOrderRoute>();
         for (const row of destResult.rows) {
-          // Before pickup, ETA targets restaurant pickup; after pickup, ETA targets customer drop.
-          destMap.set(
-            row.id,
-            row.status === 'PICKED_UP'
-              ? { lat: row.drop_lat, lng: row.drop_lng }
-              : { lat: row.pickup_lat, lng: row.pickup_lng },
-          );
+          routeMap.set(row.id, {
+            status: row.status,
+            pickup: { lat: row.pickup_lat, lng: row.pickup_lng },
+            drop: { lat: row.drop_lat, lng: row.drop_lng },
+          });
         }
 
-        await publishLocationToActiveOrders(riderId, activeOrderIds, { lat, lng }, updatedAt, destMap);
+        await publishLocationToActiveOrders(riderId, activeOrderIds, { lat, lng }, updatedAt, routeMap);
       }
 
       res.status(200).json({
