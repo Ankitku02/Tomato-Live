@@ -8,6 +8,7 @@ import { authRouter } from './modules/auth/auth.routes';
 import { evalRouter } from './modules/eval/eval.routes';
 import { ordersRouter } from './modules/orders/orders.routes';
 import { paymentsRouter } from './modules/payments/payments.routes';
+import { ridersRouter } from './modules/riders/riders.routes';
 
 export function createApp(): Express {
   const app = express();
@@ -37,8 +38,9 @@ export function createApp(): Express {
   app.use('/api/auth', authRouter);
   app.use('/api/eval', evalRouter);
   app.use('/api/orders', ordersRouter);
+  app.use('/api/riders', ridersRouter);
 
-  // Remaining routes (riders, tracking, support, docs) will be registered here.
+  // Remaining routes (tracking, support, docs) will be registered here.
 
   app.use(notFoundHandler);
   app.use(errorHandler);

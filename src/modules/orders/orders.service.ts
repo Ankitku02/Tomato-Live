@@ -4,6 +4,7 @@ import { redis } from '../../config/redis';
 import { AuthUser } from '../../middleware/auth';
 import { AppError } from '../../middleware/errorHandler';
 import { enqueueOrderDispatch } from '../dispatch/dispatch.queue';
+import { untrackActiveOrderForRider } from '../riders/riders.geo';
 import { CreateOrderInput, UpdateOrderStatusInput } from './orders.schemas';
 import {
   getAllowedNextStatuses,
@@ -400,6 +401,10 @@ export async function transitionOrderStatus(
     rider_id: updated.rider_id,
     timestamp: new Date().toISOString(),
   });
+
+  if ((updated.status === 'DELIVERED' || updated.status === 'CANCELLED') && updated.rider_id) {
+    await untrackActiveOrderForRider(updated.rider_id, updated.id);
+  }
 
   if (updated.status === 'READY') {
     await enqueueOrderDispatch(updated.id);

@@ -24,6 +24,7 @@ const envSchema = z.object({
   DISPATCH_RADIUS_KM: z.coerce.number().positive().default(5),
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
+  RUN_WORKER_IN_API: booleanString,
   OPENAI_API_KEY: z.string().optional().default(''),
   OPENAI_MODEL: z.string().min(1).default('gpt-4o-mini'),
 });
