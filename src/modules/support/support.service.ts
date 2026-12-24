@@ -35,56 +35,72 @@ interface OpenAiChatResponse {
   }>;
 }
 
-const TOOL_DEFINITIONS = [
+interface GeminiPart {
+  text?: string;
+  functionCall?: {
+    name: string;
+    args?: Record<string, unknown>;
+  };
+  functionResponse?: {
+    name: string;
+    response: Record<string, unknown>;
+  };
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    content?: {
+      role?: string;
+      parts?: GeminiPart[];
+    };
+  }>;
+  error?: { message?: string; status?: string };
+}
+
+const SYSTEM_INSTRUCTION =
+  'You are Tomato Live customer support. You MUST call the provided tools to read real order status, timeline, rider ETA, and delay classification before answering. Never invent or guess any status, timestamp, ETA, or delay reason. Always cite the exact status from tool outputs and keep answers concise.';
+
+const TOOL_SPECS = [
   {
-    type: 'function',
-    function: {
-      name: 'get_order_status',
-      description: 'Fetch the exact current order status, payment status, and timestamps from PostgreSQL.',
-      parameters: {
-        type: 'object',
-        properties: { order_id: { type: 'string' } },
-        required: ['order_id'],
-      },
-    },
+    name: 'get_order_status',
+    description: 'Fetch the exact current order status, payment status, and timestamps from PostgreSQL.',
   },
   {
-    type: 'function',
-    function: {
-      name: 'get_order_timeline',
-      description: 'Fetch chronological order events (status changes, payment webhook, rider offers).',
-      parameters: {
-        type: 'object',
-        properties: { order_id: { type: 'string' } },
-        required: ['order_id'],
-      },
-    },
+    name: 'get_order_timeline',
+    description: 'Fetch chronological order events (status changes, payment webhook, rider offers).',
   },
   {
-    type: 'function',
-    function: {
-      name: 'get_rider_location_and_eta',
-      description: 'Fetch the assigned rider online status, cached live GPS location, distance, and ETA.',
-      parameters: {
-        type: 'object',
-        properties: { order_id: { type: 'string' } },
-        required: ['order_id'],
-      },
-    },
+    name: 'get_rider_location_and_eta',
+    description: 'Fetch the assigned rider online status, cached live GPS location, distance, and ETA.',
   },
   {
-    type: 'function',
-    function: {
-      name: 'classify_delay_reason',
-      description: 'Classify whether an order is delayed and return the exact ops delay category and evidence.',
-      parameters: {
-        type: 'object',
-        properties: { order_id: { type: 'string' } },
-        required: ['order_id'],
-      },
-    },
+    name: 'classify_delay_reason',
+    description: 'Classify whether an order is delayed and return the exact ops delay category and evidence.',
   },
 ];
+
+const OPENAI_TOOL_DEFINITIONS = TOOL_SPECS.map((t) => ({
+  type: 'function',
+  function: {
+    name: t.name,
+    description: t.description,
+    parameters: {
+      type: 'object',
+      properties: { order_id: { type: 'string' } },
+      required: ['order_id'],
+    },
+  },
+}));
+
+const GEMINI_FUNCTION_DECLARATIONS = TOOL_SPECS.map((t) => ({
+  name: t.name,
+  description: t.description,
+  parameters: {
+    type: 'OBJECT',
+    properties: { order_id: { type: 'STRING' } },
+    required: ['order_id'],
+  },
+}));
 
 async function executeToolByName(name: string, orderId: string): Promise<unknown> {
   switch (name) {
@@ -132,6 +148,79 @@ function buildGroundedAnswer(
   return `${statusLine} ${etaLine} ${delay.is_delayed ? `Note (${delay.category}): ${delay.summary}` : ''}`.trim();
 }
 
+async function runGeminiToolLoop(
+  orderId: string,
+  question: string,
+): Promise<{ answer: string; toolTrace: ToolTraceEntry[] } | null> {
+  if (!env.GEMINI_API_KEY) {
+    return null;
+  }
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`;
+  const toolTrace: ToolTraceEntry[] = [];
+  const contents: Array<{ role: string; parts: GeminiPart[] }> = [
+    { role: 'user', parts: [{ text: `Order ID: ${orderId}\nQuestion: ${question}` }] },
+  ];
+
+  for (let round = 0; round < 3; round += 1) {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': env.GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+        contents,
+        tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
+        toolConfig: {
+          functionCallingConfig: {
+            mode: round === 0 ? 'ANY' : 'AUTO',
+          },
+        },
+        generationConfig: { temperature: 0 },
+      }),
+    });
+
+    const data = (await resp.json()) as GeminiResponse;
+    if (!resp.ok) {
+      throw new Error(`Gemini API HTTP ${resp.status}: ${data.error?.message || 'request failed'}`);
+    }
+
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const fnCalls = parts.filter((p) => p.functionCall?.name);
+
+    if (fnCalls.length > 0) {
+      contents.push({ role: 'model', parts });
+      const responseParts: GeminiPart[] = [];
+      for (const call of fnCalls) {
+        const name = call.functionCall!.name;
+        // Always bind tool execution to authorized orderId to prevent cross-order prompt injection.
+        const result = await executeToolByName(name, orderId);
+        toolTrace.push({ tool: name, result });
+        responseParts.push({
+          functionResponse: {
+            name,
+            response: { result },
+          },
+        });
+      }
+      contents.push({ role: 'user', parts: responseParts });
+      continue;
+    }
+
+    const text = parts
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim();
+    if (text) {
+      return { answer: text, toolTrace };
+    }
+  }
+
+  return null;
+}
+
 async function runOpenAiToolLoop(
   orderId: string,
   question: string,
@@ -142,15 +231,8 @@ async function runOpenAiToolLoop(
 
   const toolTrace: ToolTraceEntry[] = [];
   const messages: Array<Record<string, unknown>> = [
-    {
-      role: 'system',
-      content:
-        'You are Tomato Live customer support. You MUST call the provided tools to read real order status, timeline, rider ETA, and delay classification before answering. Never invent or guess any status, timestamp, ETA, or delay reason. Always cite the exact status from tool outputs and keep answers concise.',
-    },
-    {
-      role: 'user',
-      content: `Order ID: ${orderId}\nQuestion: ${question}`,
-    },
+    { role: 'system', content: SYSTEM_INSTRUCTION },
+    { role: 'user', content: `Order ID: ${orderId}\nQuestion: ${question}` },
   ];
 
   for (let round = 0; round < 3; round += 1) {
@@ -164,7 +246,7 @@ async function runOpenAiToolLoop(
         model: env.OPENAI_MODEL,
         temperature: 0,
         messages,
-        tools: TOOL_DEFINITIONS,
+        tools: OPENAI_TOOL_DEFINITIONS,
         tool_choice: round === 0 ? 'required' : 'auto',
       }),
     });
@@ -182,7 +264,6 @@ async function runOpenAiToolLoop(
     if (message.tool_calls && message.tool_calls.length > 0) {
       messages.push(message as Record<string, unknown>);
       for (const tc of message.tool_calls) {
-        // Always bind tool execution to the authorized orderId so prompt injection cannot read other orders.
         const result = await executeToolByName(tc.function.name, orderId);
         toolTrace.push({ tool: tc.function.name, result });
         messages.push({
@@ -210,10 +291,23 @@ export async function askSupport(user: AuthUser, orderId: string, question: stri
   }
   assertOrderReadAccess(user, order);
 
-  let mode: 'openai_tool_calls' | 'grounded_tool_engine' | 'grounded_fallback' = 'grounded_tool_engine';
+  let mode: 'gemini_tool_calls' | 'openai_tool_calls' | 'grounded_tool_engine' | 'grounded_fallback' =
+    'grounded_tool_engine';
   let llmResult: { answer: string; toolTrace: ToolTraceEntry[] } | null = null;
 
-  if (env.OPENAI_API_KEY) {
+  if (env.GEMINI_API_KEY) {
+    try {
+      llmResult = await runGeminiToolLoop(orderId, question);
+      if (llmResult) {
+        mode = 'gemini_tool_calls';
+      }
+    } catch (err) {
+      console.error('Gemini support call failed, falling back:', err);
+      mode = 'grounded_fallback';
+    }
+  }
+
+  if (!llmResult && env.OPENAI_API_KEY) {
     try {
       llmResult = await runOpenAiToolLoop(orderId, question);
       if (llmResult) {

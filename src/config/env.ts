@@ -25,6 +25,8 @@ const envSchema = z.object({
   OFFER_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(30),
   RIDER_OFFLINE_SECONDS: z.coerce.number().int().positive().default(60),
   RUN_WORKER_IN_API: booleanString,
+  GEMINI_API_KEY: z.string().optional().default(''),
+  GEMINI_MODEL: z.string().min(1).default('gemini-3.5-flash-lite'),
   OPENAI_API_KEY: z.string().optional().default(''),
   OPENAI_MODEL: z.string().min(1).default('gpt-4o-mini'),
 });
