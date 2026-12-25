@@ -4,7 +4,10 @@ Backend service for real-time food order dispatch and live delivery tracking.
 
 Built with Node.js, TypeScript, Express, PostgreSQL, Redis, and BullMQ.
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system diagram, sequence flow, ER data model, Redis keyspace, and design trade-offs.
+- **Live API:** https://tomato-live-9s4z.onrender.com
+- **Swagger UI:** https://tomato-live-9s4z.onrender.com/docs
+- **Health:** https://tomato-live-9s4z.onrender.com/health
+- **Architecture:** [ARCHITECTURE.md](./ARCHITECTURE.md) (system diagram, sequence flow, ER data model, Redis keyspace, and design trade-offs)
 
 ---
 
