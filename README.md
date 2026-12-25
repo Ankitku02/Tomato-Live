@@ -4,19 +4,31 @@ Backend service for real-time food order dispatch and live delivery tracking.
 
 Built with Node.js, TypeScript, Express, PostgreSQL, Redis, and BullMQ.
 
-## What's Inside
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system diagram, sequence flow, ER data model, Redis keyspace, and design trade-offs.
 
-- **Auth & Roles** (`customer`, `restaurant`, `rider`, `admin`) with JWT and Zod request validation.
-- **Orders & State Machine** — idempotent `POST /api/orders` (`Idempotency-Key`), strict lifecycle transitions (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + cancel rules), audit log in `order_events`.
-- **Payments Webhook** — raw-body HMAC-SHA256 verification (`X-Signature: t=...,v1=...`), timestamp tolerance window against replays, and idempotent event handling via `payment_events.event_id`.
-- **Rider Locations** — high-frequency GPS pings written to Redis GEO + 60s TTL heartbeat key via a single pipeline (no Postgres write per ping). Riders silent for 60s are excluded as offline.
-- **Async Dispatch Worker** — when an order moves to `READY`, a job is pushed to BullMQ (`order-dispatch`). The worker finds the nearest online rider with spare capacity, creates a 30s offer, and schedules a delayed timeout job to move on to the next rider if unanswered.
-- **Live Tracking (SSE)** — `GET /api/orders/:id/track` streams an initial snapshot plus live status, assignment, payment, and location events with door-to-door ETA (`rider → pickup → drop`, then `rider → drop`). All SSE clients share a single Redis Pub/Sub subscriber socket.
-- **Order Support** — `POST /api/support/ask` reads real DB/Redis state through tools (`get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `classify_delay_reason`) using Gemini or OpenAI function calling, with a deterministic tool-based fallback when no LLM key is set or an upstream call fails.
-- **Rate Limiting** — Redis-backed per-actor (or IP) fixed-window limiter with standard `X-RateLimit-*` headers.
-- **API Docs** — Swagger UI at `/docs` and OpenAPI JSON at `/openapi.json`.
+---
 
-## Architecture
+## Feature Status
+
+| Feature | Status | Notes |
+| :--- | :--- | :--- |
+| Auth & roles (`customer`, `restaurant`, `rider`, `admin`) | Done | JWT auth, Zod validation, uniform `{ error: { code, message } }` shape |
+| OpenAPI docs (`/docs` & `/openapi.json`) | Done | Swagger UI with bearer auth support |
+| Order state machine & idempotency | Done | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` (+ cancel rules), `Idempotency-Key` replay & payload mismatch check (`409`) |
+| Rider location ingestion & offline detection | Done | Redis GEO + 60s TTL heartbeat via single pipeline; silent >60s excluded as offline |
+| Async dispatch worker & concurrency safety | Done | BullMQ queue, nearest online rider, 30s timeout re-dispatch, row-locked accept (`delivery_offers → orders → riders`), partial unique index & capacity CHECK |
+| Live tracking (SSE) & ETA | Done | `GET /api/orders/:id/track`, shared single-socket Redis Pub/Sub multiplexer, door-to-door Haversine ETA |
+| Payment webhook verification | Done | Raw-body HMAC-SHA256 (`X-Signature: t=...,v1=...`), replay window, idempotent `payment_events.event_id` |
+| Order support & delay classification | Done | `POST /api/support/ask` with tool calls (`get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `classify_delay_reason`) + admin ops breakdown (`GET /api/support/ops/delays`) |
+| Dispatch race integration test | Done | `tests/integration/dispatch-race.test.ts` (20 parallel accepts, capacity skip, timeout expiry) |
+| Load simulator script | Done | `scripts/simulate.ts` (defaults: 100 moving riders, 200 orders) |
+| Redis rate limiting | Done | Per-actor (or IP) fixed-window limiter with `X-RateLimit-*` headers |
+| 2-order route batching | Not built | Single order per offer currently |
+| Surge-aware assignment | Not built | Nearest eligible rider currently |
+
+---
+
+## Architecture Overview
 
 ```mermaid
 flowchart LR
@@ -33,49 +45,67 @@ flowchart LR
   PubSub --> SSE[SSE /api/orders/:id/track]
 ```
 
-## Key Design Decisions
+Full diagrams, ER schema, Redis keys, and trade-offs live in [ARCHITECTURE.md](./ARCHITECTURE.md).
 
-### Preventing double assignment and over-capacity
-Accepting an offer runs in a single PostgreSQL transaction with a fixed lock order (`delivery_offers → orders → riders`) using `SELECT ... FOR UPDATE`, followed by conditional updates (`WHERE rider_id IS NULL` and `WHERE active_order_count < capacity`). On top of that, the schema enforces:
-- Partial unique index `uq_delivery_offers_one_accepted_per_order` on `delivery_offers (order_id) WHERE status = 'ACCEPTED'`
-- Check constraint `active_order_count >= 0 AND active_order_count <= capacity` on `riders`
+---
 
-### Late accepts after timeout
-`acceptOffer` evaluates `expires_at > NOW()` using PostgreSQL's clock inside the row lock. If the offer has expired, it marks the offer `EXPIRED`, commits that change, re-enqueues dispatch for the next nearest rider, and returns `409 OFFER_EXPIRED`.
+## Setup
 
-### Scaling location pings
-Each `POST /api/riders/:id/location` call runs one Redis pipeline (`GEOADD`, `SET ... EX 60`, `HSET`, `EXPIRE`, `SMEMBERS`) with no Postgres write on the hot path. Inactive riders drop off automatically when their heartbeat key expires and get pruned from `riders:geo` during searches.
-
-### Keeping SSE connections cheap
-Instead of opening a Redis subscriber connection per client, `src/modules/tracking/pubsub.ts` keeps one subscriber socket per process and fans out messages in memory to connected SSE responses.
-
-## Local Setup
+### 1. Environment
+Copy [`.env.example`](./.env.example) to `.env` and fill in your values:
 
 ```bash
 cp .env.example .env
-npm install
-npm run migrate
 ```
 
-For local Postgres & Redis with Docker:
+Key variables from `.env.example`:
+
+| Variable | Default | Notes |
+| :--- | :--- | :--- |
+| `PORT` | `3000` | HTTP server port |
+| `DATABASE_URL` | Required | PostgreSQL URL (`?sslmode=require` enables TLS, e.g. Neon) |
+| `REDIS_URL` | Required | Redis TCP URL (`rediss://...` supported, e.g. Upstash) |
+| `JWT_SECRET` | Required | Strong random secret for signing JWTs |
+| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Secret used to verify `X-Signature` |
+| `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed clock drift for webhooks |
+| `ENABLE_EVAL_HOOKS` | `false` | Set `true` to enable `POST /api/eval/actors` |
+| `DISPATCH_RADIUS_KM` | `5` | Search radius for nearby riders |
+| `OFFER_TIMEOUT_SECONDS` | `30` | Timeout before re-offering |
+| `RIDER_OFFLINE_SECONDS` | `60` | Heartbeat TTL for online status |
+| `RUN_WORKER_IN_API` | `false` | Set `true` to run BullMQ worker inside the API process |
+| `RATE_LIMIT_ENABLED` | `true` | Enable Redis rate limiter |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window size |
+| `RATE_LIMIT_MAX_REQUESTS` | `180` | Max requests per window per actor/IP |
+| `GEMINI_API_KEY` | Optional | Enables Gemini tool calling on `/api/support/ask` |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model |
+| `OPENAI_API_KEY` | Optional | Enables OpenAI tool calling on `/api/support/ask` |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
+
+### 2. Dependencies & Database
+
+For local PostgreSQL & Redis via Docker:
 ```bash
 docker compose up -d
 ```
 
-For managed cloud instances (Neon / Upstash), set `DATABASE_URL` (`?sslmode=require`) and `REDIS_URL` (`rediss://...`) in `.env`.
+Install packages and apply migrations:
+```bash
+npm install
+npm run migrate
+```
 
-### Running
+### 3. Run Locally
 
 ```bash
-npm run dev         # API server (port 3000)
+npm run dev         # API server on http://localhost:3000
 npm run dev:worker  # BullMQ dispatch worker
 ```
 
-To run both in a single process, set `RUN_WORKER_IN_API=true`.
+To run both API and worker in one terminal, set `RUN_WORKER_IN_API=true`.
 
-## Commands
+### 4. Commands
 
-| Command | What it does |
+| Command | Purpose |
 | :--- | :--- |
 | `npm run typecheck` | TypeScript type check |
 | `npm run build` | Compile `src/` to `dist/` |
@@ -85,13 +115,58 @@ To run both in a single process, set `RUN_WORKER_IN_API=true`.
 | `npm run simulate` | Load simulator (defaults: 100 moving riders, 200 orders) |
 | `npm run migrate` | Run pending SQL migrations in `db/migrations/` |
 
+---
+
+## Test Logins & Actors
+
+No hardcoded static credentials are seeded in the database. Create fresh test accounts in either of two ways:
+
+### Option A: Bulk test actors (fastest — requires `ENABLE_EVAL_HOOKS=true`)
+```bash
+curl -X POST http://localhost:3000/api/eval/actors \
+  -H "Content-Type: application/json" \
+  -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+```
+Returns ready-to-use IDs and signed JWTs:
+```json
+{
+  "riders": [{ "id": "...", "token": "...", "capacity": 2 }],
+  "restaurants": [{ "id": "...", "token": "..." }],
+  "customers": [{ "id": "...", "token": "..." }]
+}
+```
+
+### Option B: Standard signup & login
+- **Customer:**
+  ```bash
+  curl -X POST http://localhost:3000/api/auth/register \
+    -H "Content-Type: application/json" \
+    -d '{"email":"customer@test.local","password":"password123","name":"Test Customer","role":"customer"}'
+  ```
+- **Restaurant:**
+  ```bash
+  curl -X POST http://localhost:3000/api/auth/register \
+    -H "Content-Type: application/json" \
+    -d '{"email":"restaurant@test.local","password":"password123","name":"Test Owner","role":"restaurant","restaurant":{"name":"Spice Kitchen","lat":12.9716,"lng":77.5946}}'
+  ```
+- **Rider:**
+  ```bash
+  curl -X POST http://localhost:3000/api/auth/register \
+    -H "Content-Type: application/json" \
+    -d '{"email":"rider@test.local","password":"password123","name":"Test Rider","role":"rider","rider":{"capacity":2}}'
+  ```
+- **Login:** `POST /api/auth/login` with `{"email":"...","password":"password123"}`.
+- **Admin:** Cannot self-register via the public signup endpoint; promote a user row directly in PostgreSQL (`UPDATE users SET role = 'admin' WHERE email = '...';`) if needed for `GET /api/support/ops/delays`.
+
+---
+
 ## Endpoints
 
-Full schemas and interactive testing are available at `/docs`.
+Interactive Swagger UI is served at `/docs` (raw OpenAPI JSON at `/openapi.json`).
 
 - `GET /health`
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
-- `POST /api/eval/actors` (enabled when `ENABLE_EVAL_HOOKS=true`)
+- `POST /api/eval/actors` (gated by `ENABLE_EVAL_HOOKS=true`)
 - `POST /api/orders` (`Idempotency-Key` header required)
 - `GET /api/orders/:id`
 - `POST /api/orders/:id/status`
@@ -103,42 +178,33 @@ Full schemas and interactive testing are available at `/docs`.
 - `POST /api/support/ask`
 - `GET /api/support/ops/delays` (`admin` only)
 
-All error responses use the same shape:
-```json
-{
-  "error": {
-    "code": "ERROR_CODE",
-    "message": "Details"
-  }
-}
-```
-
-## Environment Variables
-
-| Variable | Default | Notes |
-| :--- | :--- | :--- |
-| `PORT` | `3000` | HTTP server port |
-| `DATABASE_URL` | Required | PostgreSQL connection string |
-| `REDIS_URL` | Required | Redis connection string (`rediss://` supported) |
-| `JWT_SECRET` | Required | Random secret for JWT signing |
-| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Secret used to verify `X-Signature` |
-| `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed clock drift for webhooks |
-| `ENABLE_EVAL_HOOKS` | `false` | Enables `POST /api/eval/actors` |
-| `DISPATCH_RADIUS_KM` | `5` | Search radius for nearby riders |
-| `OFFER_TIMEOUT_SECONDS` | `30` | Timeout before re-offering |
-| `RIDER_OFFLINE_SECONDS` | `60` | Heartbeat TTL for online status |
-| `RUN_WORKER_IN_API` | `false` | Run BullMQ worker inside API process |
-| `RATE_LIMIT_ENABLED` | `true` | Enable Redis rate limiter |
-| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window size |
-| `RATE_LIMIT_MAX_REQUESTS` | `180` | Max requests per window per actor/IP |
-| `GEMINI_API_KEY` | Optional | Enables Gemini tool calling on `/api/support/ask` |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model |
-| `OPENAI_API_KEY` | Optional | Enables OpenAI tool calling on `/api/support/ask` |
-| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
+---
 
 ## Deployment
 
 - Build: `npm install && npm run build`
 - Start: `npm run migrate:prod && npm start`
-- Set `RUN_WORKER_IN_API=true` for a single service, or run `npm run start:worker` separately.
+- Set `RUN_WORKER_IN_API=true` for a single service, or run `npm run start:worker` as a separate worker.
 - Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ENABLE_EVAL_HOOKS=true`, and a strong random `JWT_SECRET`.
+
+---
+
+## AI Usage Log
+
+### In the application (`POST /api/support/ask`)
+- Uses LLM function calling (Gemini `gemini-3.5-flash-lite` or OpenAI `gpt-4o-mini`) strictly through 4 read-only tools bound to the authorized `order_id`:
+  - `get_order_status`
+  - `get_order_timeline`
+  - `get_rider_location_and_eta`
+  - `classify_delay_reason`
+- Tool execution is always scoped to the authenticated caller's `order_id` so prompt input cannot read other orders.
+- If no LLM key is configured or the upstream API returns an error (e.g. `503` / rate limit), the service falls back to a deterministic tool-based response built from the exact same live PostgreSQL and Redis reads.
+
+### During development
+| Area | How AI was used | How it was verified |
+| :--- | :--- | :--- |
+| Scaffolding & config | Generated initial TypeScript Express structure, `tsconfig.json`, `docker-compose.yml`, and `.env.example` | `npm run typecheck`, `npm run build` |
+| Schema & migrations | Drafted `db/migrations/001_init.sql` (constraints, partial unique indexes, triggers) and `src/db/migrate.ts` | Applied cleanly on Neon PostgreSQL (`npm run migrate`) |
+| Core modules & tests | Drafted auth, orders state machine, HMAC webhook verifier, Redis GEO helper, BullMQ dispatch worker, SSE Pub/Sub multiplexer, support tool loop, and OpenAPI spec | `npm test` (13 unit tests) + live `npm run verify` (16/16 checks against Neon, Upstash, BullMQ, SSE, and Gemini) |
+| Bug caught & fixed during testing | Live SSE test exposed an ETA mismatch between `snapshot` (`rider → pickup → drop`) and `location` (`rider → pickup` only) | Updated `riders.geo.ts` / `riders.routes.ts` so both emit door-to-door ETA; re-verified in `npm run verify` (`5m → 4m`) |
+| Documentation | Drafted `README.md`, `ARCHITECTURE.md`, and OpenAPI spec | Reviewed against actual schema, routes, and env config |
