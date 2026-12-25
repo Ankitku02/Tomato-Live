@@ -90,11 +90,22 @@ export async function dispatchOrder(orderId: string, retryCount = 0): Promise<Di
     return { action: 'no_rider_available', reason: 'no_online_riders_in_radius' };
   }
 
-  // Check capacity in PostgreSQL while preserving nearest-first ordering.
+  // Check spare capacity in PostgreSQL INCLUDING active in-flight pending offers
+  // so burst orders fan out across nearby riders instead of piling onto one rider.
   const candidateIds = untriedNearby.map((r) => r.riderId);
   const eligibleResult = await query<{ id: string }>(
-    `SELECT id FROM riders
-     WHERE id = ANY($1::uuid[]) AND active_order_count < capacity`,
+    `SELECT r.id
+     FROM riders r
+     LEFT JOIN (
+       SELECT rider_id, COUNT(*)::int AS pending_count
+       FROM delivery_offers
+       WHERE rider_id = ANY($1::uuid[])
+         AND status = 'PENDING'
+         AND expires_at > NOW()
+       GROUP BY rider_id
+     ) p ON p.rider_id = r.id
+     WHERE r.id = ANY($1::uuid[])
+       AND (r.active_order_count + COALESCE(p.pending_count, 0)) < r.capacity`,
     [candidateIds],
   );
   const eligibleSet = new Set(eligibleResult.rows.map((r) => r.id));
@@ -126,12 +137,25 @@ export async function dispatchOrder(orderId: string, retryCount = 0): Promise<Di
       return null;
     }
 
-    const lockedRider = await client.query<{ id: string; capacity: number; active_order_count: number }>(
-      `SELECT id, capacity, active_order_count FROM riders WHERE id = $1 FOR UPDATE`,
-      [chosen.riderId],
-    );
+    const lockedRider = await client.query<{
+      id: string;
+      capacity: number;
+      active_order_count: number;
+    }>(`SELECT id, capacity, active_order_count FROM riders WHERE id = $1 FOR UPDATE`, [
+      chosen.riderId,
+    ]);
     const rider = lockedRider.rows[0];
     if (!rider || rider.active_order_count >= rider.capacity) {
+      return null;
+    }
+
+    const pendingCountRes = await client.query<{ pending_count: number }>(
+      `SELECT COUNT(*)::int AS pending_count
+       FROM delivery_offers
+       WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > NOW()`,
+      [chosen.riderId],
+    );
+    if (rider.active_order_count + (pendingCountRes.rows[0]?.pending_count ?? 0) >= rider.capacity) {
       return null;
     }
 
