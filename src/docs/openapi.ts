@@ -4,7 +4,7 @@ export const openApiSpec = {
     title: 'Tomato Live API',
     version: '1.0.0',
     description:
-      'Order dispatch, rider location ingestion, realtime SSE tracking with ETA, signed payment webhooks, and grounded AI support backend.',
+      'Backend for food order dispatch, rider location ingestion, SSE live tracking with ETA, signed payment webhooks, and tool-backed order support.',
   },
   servers: [{ url: '/', description: 'Current server' }],
   components: {

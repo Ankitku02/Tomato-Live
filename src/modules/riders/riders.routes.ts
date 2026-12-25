@@ -78,7 +78,7 @@ ridersRouter.post(
   },
 );
 
-// Exact test hook contract: returns {"offers": [{"offer_id", "order_id"}]}
+// Active non-expired pending offers: { offers: [{ offer_id, order_id }] }
 ridersRouter.get(
   '/:id/offers',
   requireAuth,

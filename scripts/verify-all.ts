@@ -65,7 +65,7 @@ async function waitForOffer(
 }
 
 async function main(): Promise<void> {
-  console.log('=== Tomato Live Single-Command Live Verification ===\n');
+  console.log('Running Tomato Live end-to-end checks...\n');
 
   const app = createApp();
   const worker = startDispatchWorker();
@@ -146,7 +146,7 @@ async function main(): Promise<void> {
       `pingA=${pingA.status} pingB=${pingB.status}`,
     );
     record(
-      'Rate Limit Headers (Bonus)',
+      'Rate Limit Headers',
       Boolean(pingA.headers.get('x-ratelimit-limit')) &&
         Boolean(pingA.headers.get('x-ratelimit-remaining')),
       `limit=${pingA.headers.get('x-ratelimit-limit')} remaining=${pingA.headers.get('x-ratelimit-remaining')}`,

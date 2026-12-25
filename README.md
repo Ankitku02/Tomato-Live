@@ -1,164 +1,144 @@
-# Tomato Live — Order Dispatch & Live Tracking Backend
+# Tomato Live
 
-Production-grade food delivery backend built with **Node.js, TypeScript, Express, PostgreSQL (Neon), Redis (Upstash), and BullMQ**.
+Backend service for real-time food order dispatch and live delivery tracking.
 
-Handles idempotent order creation, strict order state transitions, signed payment webhooks, high-frequency rider GPS ingestion with 60s offline detection, concurrency-safe async dispatch (zero double assignment, zero capacity breach), realtime SSE tracking with updating ETA, and grounded AI support with tool calls.
+Built with Node.js, TypeScript, Express, PostgreSQL, Redis, and BullMQ.
 
----
+## What's Inside
+
+- **Auth & Roles** (`customer`, `restaurant`, `rider`, `admin`) with JWT and Zod request validation.
+- **Orders & State Machine** — idempotent `POST /api/orders` (`Idempotency-Key`), strict lifecycle transitions (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` + cancel rules), audit log in `order_events`.
+- **Payments Webhook** — raw-body HMAC-SHA256 verification (`X-Signature: t=...,v1=...`), timestamp tolerance window against replays, and idempotent event handling via `payment_events.event_id`.
+- **Rider Locations** — high-frequency GPS pings written to Redis GEO + 60s TTL heartbeat key via a single pipeline (no Postgres write per ping). Riders silent for 60s are excluded as offline.
+- **Async Dispatch Worker** — when an order moves to `READY`, a job is pushed to BullMQ (`order-dispatch`). The worker finds the nearest online rider with spare capacity, creates a 30s offer, and schedules a delayed timeout job to move on to the next rider if unanswered.
+- **Live Tracking (SSE)** — `GET /api/orders/:id/track` streams an initial snapshot plus live status, assignment, payment, and location events with door-to-door ETA (`rider → pickup → drop`, then `rider → drop`). All SSE clients share a single Redis Pub/Sub subscriber socket.
+- **Order Support** — `POST /api/support/ask` reads real DB/Redis state through tools (`get_order_status`, `get_order_timeline`, `get_rider_location_and_eta`, `classify_delay_reason`) using Gemini or OpenAI function calling, with a deterministic tool-based fallback when no LLM key is set or an upstream call fails.
+- **Rate Limiting** — Redis-backed per-actor (or IP) fixed-window limiter with standard `X-RateLimit-*` headers.
+- **API Docs** — Swagger UI at `/docs` and OpenAPI JSON at `/openapi.json`.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  C[Customer / Restaurant / Rider] --> API[Express API Server]
-  API --> RL[Redis Rate Limiter]
-  API --> PG[(PostgreSQL / Neon)]
-  API --> RGEO[(Redis GEO + TTL Heartbeat)]
-  API -->|enqueue on READY| Q[(BullMQ Queue)]
-  Q --> W[Async Dispatch Worker]
-  W --> RGEO
-  W --> PG
-  W -->|30s delayed timeout job| Q
-  API -->|publish status & GPS| PS((Redis Pub/Sub Hub))
-  RGEO -->|active order ping| PS
-  PS --> SSE[GET /api/orders/:id/track SSE]
-  API --> AI[POST /api/support/ask Tool Loop]
-  AI --> PG
-  AI --> RGEO
+  Client[Customer / Restaurant / Rider] --> API[Express API]
+  API --> PG[(PostgreSQL)]
+  API --> Redis[(Redis GEO + TTL)]
+  API -->|enqueue on READY| Queue[(BullMQ)]
+  Queue --> Worker[Dispatch Worker]
+  Worker --> Redis
+  Worker --> PG
+  Worker -->|30s timeout job| Queue
+  API -->|publish events| PubSub((Redis Pub/Sub))
+  Redis -->|location updates| PubSub
+  PubSub --> SSE[SSE /api/orders/:id/track]
 ```
 
-### Module Structure
-```text
-src/
-  config/       # Zod-validated env, PostgreSQL pool (Neon TLS), Redis clients
-  db/           # Transactional SQL migration runner
-  docs/         # OpenAPI 3.0 specification (/openapi.json & /docs)
-  middleware/   # JWT auth, role guards, Zod validation, Redis rate limiter, error envelope
-  modules/
-    auth/       # register, login, me
-    eval/       # POST /api/eval/actors (env-flag gated)
-    orders/     # state machine, idempotent order creation, status transitions
-    payments/   # raw-body HMAC-SHA256 webhook verification & idempotency
-    riders/     # Redis GEO 5s pings, 60s offline heartbeat, offers & accept
-    dispatch/   # BullMQ queue, nearest-rider dispatch, timeout & row-locked accept
-    tracking/   # Haversine ETA, shared single-socket Redis Pub/Sub multiplexer, SSE
-    support/    # Gemini / OpenAI function-calling + grounded fallback + ops delay classifier
-  workers/      # BullMQ dispatch worker processor
-  app.ts        # Express app composition
-  server.ts     # API entrypoint (supports RUN_WORKER_IN_API=true for single deployable)
-  worker.ts     # Standalone dispatch worker entrypoint
-db/migrations/  # 001_init.sql (schema, triggers, CHECK & partial unique constraints)
-scripts/        # verify-all.ts (single-command check) & simulate.ts (G2 load simulator)
-tests/          # Vitest unit tests + G1 integration race tests
+## Key Design Decisions
+
+### Preventing double assignment and over-capacity
+Accepting an offer runs in a single PostgreSQL transaction with a fixed lock order (`delivery_offers → orders → riders`) using `SELECT ... FOR UPDATE`, followed by conditional updates (`WHERE rider_id IS NULL` and `WHERE active_order_count < capacity`). On top of that, the schema enforces:
+- Partial unique index `uq_delivery_offers_one_accepted_per_order` on `delivery_offers (order_id) WHERE status = 'ACCEPTED'`
+- Check constraint `active_order_count >= 0 AND active_order_count <= capacity` on `riders`
+
+### Late accepts after timeout
+`acceptOffer` evaluates `expires_at > NOW()` using PostgreSQL's clock inside the row lock. If the offer has expired, it marks the offer `EXPIRED`, commits that change, re-enqueues dispatch for the next nearest rider, and returns `409 OFFER_EXPIRED`.
+
+### Scaling location pings
+Each `POST /api/riders/:id/location` call runs one Redis pipeline (`GEOADD`, `SET ... EX 60`, `HSET`, `EXPIRE`, `SMEMBERS`) with no Postgres write on the hot path. Inactive riders drop off automatically when their heartbeat key expires and get pruned from `riders:geo` during searches.
+
+### Keeping SSE connections cheap
+Instead of opening a Redis subscriber connection per client, `src/modules/tracking/pubsub.ts` keeps one subscriber socket per process and fans out messages in memory to connected SSE responses.
+
+## Local Setup
+
+```bash
+cp .env.example .env
+npm install
+npm run migrate
 ```
 
----
+For local Postgres & Redis with Docker:
+```bash
+docker compose up -d
+```
 
-## API Contract & Automated Test Hooks
+For managed cloud instances (Neon / Upstash), set `DATABASE_URL` (`?sslmode=require`) and `REDIS_URL` (`rediss://...`) in `.env`.
 
-Interactive Swagger UI: **`GET /docs`** (raw JSON: **`GET /openapi.json`**)
+### Running
 
-| Endpoint | Auth | Notes |
-| :--- | :--- | :--- |
-| `GET /health` | Public | Checks PostgreSQL + Redis connectivity |
-| `POST /api/auth/register` | Public | Registers `customer`, `restaurant`, or `rider` |
-| `POST /api/auth/login` | Public | Returns JWT token + profile |
-| `GET /api/auth/me` | JWT | Current user profile |
-| `POST /api/eval/actors` | Env flag | Gated by `ENABLE_EVAL_HOOKS=true`; returns `{ riders: [{id, token, capacity}], restaurants: [{id, token}], customers: [{id, token}] }` |
-| `POST /api/orders` | JWT (`customer`/`admin`) | Requires `Idempotency-Key` header; returns `id`, `status`, `total` |
-| `GET /api/orders/:id` | JWT (owner/admin) | Returns order JSON including `id`, `status`, `total` |
-| `POST /api/orders/:id/status` | JWT (role-checked) | Enforces `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` (+ cancel rules); enqueues BullMQ dispatch on `READY` |
-| `GET /api/orders/:id/track` | JWT (`Bearer` or `?token=`) | SSE stream: initial `snapshot` + live `status`, `assigned`, `payment`, `location` events with door-to-door ETA |
-| `POST /api/riders/:id/location` | JWT (`rider`/`admin`) | Single Redis pipeline (`GEOADD` + `SET EX 60` + `HSET` + `SMEMBERS`); silent >60s = offline |
-| `GET /api/riders/:id/offers` | JWT (`rider`/`admin`) | Exact shape: `{ "offers": [{ "offer_id", "order_id" }] }` |
-| `POST /api/riders/:id/offers/:offerId/accept` | JWT (`rider`/`admin`) | Transactional row-locked accept (zero double assign, zero over-capacity) |
-| `POST /api/payments/webhook` | `X-Signature` HMAC | Raw body verified with `t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw>")>`, replay window + idempotent `event_id` |
-| `POST /api/support/ask` | JWT (owner/admin) | Real DB/Redis tool calls (Gemini / OpenAI / grounded fallback) + delay classification |
-| `GET /api/support/ops/delays` | JWT (`admin`) | Active order counts grouped by delay reason |
+```bash
+npm run dev         # API server (port 3000)
+npm run dev:worker  # BullMQ dispatch worker
+```
 
-All errors share one consistent envelope:
+To run both in a single process, set `RUN_WORKER_IN_API=true`.
+
+## Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `npm run typecheck` | TypeScript type check |
+| `npm run build` | Compile `src/` to `dist/` |
+| `npm test` | Offline unit tests (state machine, webhook HMAC, ETA, delay classifier) |
+| `npm run test:integration` | Concurrent dispatch race tests against configured DB + Redis |
+| `npm run verify` | End-to-end smoke check (API + worker + DB + Redis + SSE + support) |
+| `npm run simulate` | Load simulator (defaults: 100 moving riders, 200 orders) |
+| `npm run migrate` | Run pending SQL migrations in `db/migrations/` |
+
+## Endpoints
+
+Full schemas and interactive testing are available at `/docs`.
+
+- `GET /health`
+- `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
+- `POST /api/eval/actors` (enabled when `ENABLE_EVAL_HOOKS=true`)
+- `POST /api/orders` (`Idempotency-Key` header required)
+- `GET /api/orders/:id`
+- `POST /api/orders/:id/status`
+- `GET /api/orders/:id/track` (SSE; accepts `Authorization: Bearer <jwt>` or `?token=<jwt>`)
+- `POST /api/riders/:id/location`
+- `GET /api/riders/:id/offers` → `{ "offers": [{ "offer_id", "order_id" }] }`
+- `POST /api/riders/:id/offers/:offerId/accept`
+- `POST /api/payments/webhook` (`X-Signature: t=<unix>,v1=<hex hmac-sha256>`)
+- `POST /api/support/ask`
+- `GET /api/support/ops/delays` (`admin` only)
+
+All error responses use the same shape:
 ```json
 {
   "error": {
     "code": "ERROR_CODE",
-    "message": "Human-readable explanation"
+    "message": "Details"
   }
 }
 ```
 
----
-
-## Setup & Commands
-
-```bash
-# 1. Configure environment
-cp .env.example .env
-
-# 2. Install dependencies
-npm install
-
-# 3. Apply PostgreSQL migrations (works with Neon or local Postgres)
-npm run migrate
-
-# 4. Run API & worker separately (or set RUN_WORKER_IN_API=true for single process)
-npm run dev
-npm run dev:worker
-
-# 5. Build & verify
-npm run typecheck
-npm run build
-npm test                 # offline unit tests
-npm run test:integration # G1 concurrency race integration test (requires DB + Redis)
-npm run verify           # single-command live end-to-end check (API + worker + DB + Redis + SSE + AI)
-npm run simulate         # G2 load simulator (100 moving riders, 200 orders)
-```
-
----
-
 ## Environment Variables
 
-| Variable | Default / Required | Purpose |
+| Variable | Default | Notes |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | Required | PostgreSQL URL (Neon `?sslmode=require` auto-enables TLS) |
-| `REDIS_URL` | Required | Redis TCP URL (Upstash `rediss://...` supported) |
-| `JWT_SECRET` | Required | Strong random secret (e.g., 96-char hex) |
-| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Exact secret for automated webhook signing tests |
-| `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | `300` | Replay protection window |
-| `ENABLE_EVAL_HOOKS` | `false` (`true` on eval deploy) | Enables `POST /api/eval/actors` |
-| `DISPATCH_RADIUS_KM` | `5` | Nearest-rider search radius |
-| `OFFER_TIMEOUT_SECONDS` | `30` | Offer acceptance timeout before re-dispatch |
-| `RIDER_OFFLINE_SECONDS` | `60` | Rider heartbeat TTL |
-| `RUN_WORKER_IN_API` | `false` | Set `true` for single-container deployment (Render/Railway) |
-| `RATE_LIMIT_ENABLED` | `true` | Bonus Redis-backed per-actor/IP rate limiter |
-| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window |
+| `PORT` | `3000` | HTTP server port |
+| `DATABASE_URL` | Required | PostgreSQL connection string |
+| `REDIS_URL` | Required | Redis connection string (`rediss://` supported) |
+| `JWT_SECRET` | Required | Random secret for JWT signing |
+| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Secret used to verify `X-Signature` |
+| `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed clock drift for webhooks |
+| `ENABLE_EVAL_HOOKS` | `false` | Enables `POST /api/eval/actors` |
+| `DISPATCH_RADIUS_KM` | `5` | Search radius for nearby riders |
+| `OFFER_TIMEOUT_SECONDS` | `30` | Timeout before re-offering |
+| `RIDER_OFFLINE_SECONDS` | `60` | Heartbeat TTL for online status |
+| `RUN_WORKER_IN_API` | `false` | Run BullMQ worker inside API process |
+| `RATE_LIMIT_ENABLED` | `true` | Enable Redis rate limiter |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window size |
 | `RATE_LIMIT_MAX_REQUESTS` | `180` | Max requests per window per actor/IP |
-| `GEMINI_API_KEY` | Optional | Enables Gemini tool-calling in `POST /api/support/ask` |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model name |
-| `OPENAI_API_KEY` | Optional | Enables OpenAI tool-calling in `POST /api/support/ask` |
-| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model name |
+| `GEMINI_API_KEY` | Optional | Enables Gemini tool calling on `/api/support/ask` |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model |
+| `OPENAI_API_KEY` | Optional | Enables OpenAI tool calling on `/api/support/ask` |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
 
----
+## Deployment
 
-## Deployment Checklist (Render / Railway / Fly.io)
-- Build command: `npm install && npm run build`
-- Start command: `npm run migrate:prod && npm start`
-- Set `RUN_WORKER_IN_API=true` (single deployable) or deploy `npm run start:worker` as a second worker service
-- Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`
-- Set `ENABLE_EVAL_HOOKS=true`
-- Generate a strong random `JWT_SECRET`
-
----
-
-## Walkthrough Notes
-
-1. **How do you prevent double assignment and over-capacity?**
-   - Consistent lock ordering inside one PostgreSQL transaction (`delivery_offers → orders → riders`) with `SELECT ... FOR UPDATE`.
-   - Atomic conditional updates (`WHERE id = $2 AND rider_id IS NULL`, `WHERE id = $1 AND active_order_count < capacity`).
-   - Database-level safety nets: partial unique index `uq_delivery_offers_one_accepted_per_order` (`WHERE status = 'ACCEPTED'`) and `CHECK (active_order_count >= 0 AND active_order_count <= capacity)`.
-2. **What happens when a rider accepts after the 30-second timeout?**
-   - `acceptOffer` checks `(expires_at > NOW())` using the PostgreSQL clock inside the row lock.
-   - If expired, the offer is atomically marked `EXPIRED`, committed, a fresh `dispatch-order` job is enqueued for the next nearest rider, and the client receives `409 OFFER_EXPIRED`.
-3. **How do high-frequency (5s) location writes scale?**
-   - Every ping uses a **single Redis pipeline round-trip** (`GEOADD` + `SET EX 60` + `HSET` + `EXPIRE` + `SMEMBERS`) with **zero PostgreSQL writes per ping**.
-   - Offline riders expire naturally via Redis TTL and are lazily pruned from `riders:geo` during `GEOSEARCH`.
-   - SSE clients share a **single Redis Pub/Sub subscriber socket** via an in-memory fan-out hub (`src/modules/tracking/pubsub.ts`).
+- Build: `npm install && npm run build`
+- Start: `npm run migrate:prod && npm start`
+- Set `RUN_WORKER_IN_API=true` for a single service, or run `npm run start:worker` separately.
+- Set `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ENABLE_EVAL_HOOKS=true`, and a strong random `JWT_SECRET`.

@@ -37,7 +37,7 @@ export function createApp(): Express {
 
   app.use(express.json({ limit: '1mb' }));
 
-  // Bonus: Redis-backed rate limiting (scoped per actor or IP; skips /health, /docs, /api/eval, webhooks).
+  // Rate limit per authenticated actor (or IP when unauthenticated).
   app.use(redisRateLimiter);
 
   app.get('/health', async (_req: Request, res: Response) => {
