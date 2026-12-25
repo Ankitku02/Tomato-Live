@@ -13,7 +13,10 @@
     "migrate": "tsx src/db/migrate.ts",
     "migrate:prod": "node dist/db/migrate.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:integration": "node -e \"const { spawnSync } = require('child_process'); const r = spawnSync('npx', ['vitest', 'run', 'tests/integration'], { stdio: 'inherit', shell: true, env: { ...process.env, RUN_INTEGRATION_TESTS: 'true' } }); process.exit(r.status ?? 1);\"",
+    "verify": "tsx scripts/verify-all.ts",
+    "simulate": "tsx scripts/simulate.ts"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
